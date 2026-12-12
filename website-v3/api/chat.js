@@ -5,21 +5,39 @@ const ID_RE = /^[a-z0-9_]{1,40}$/;
 const LIMIT = Number(process.env.CHAT_LIMIT_PER_HOUR || 60);
 const GEMINI_MODELS = (process.env.GEMINI_MODEL || 'gemini-3.5-flash,gemini-3.1-flash-lite,gemini-3.8-flash,gemini-3.1-pro-preview').split(',').map(s => s.trim()).filter(Boolean);
 
-async function viaBridge(c, agent_id, messages) {
+// Leave five seconds of the 60 s function budget for platform overhead.
+const BUDGET_MS = 55_000;
+
+function attemptSignal(deadline, cap) {
+  const remaining = Math.floor(deadline - performance.now());
+  if (remaining <= 0) throw new DOMException('Deadline exceeded', 'TimeoutError');
+  return AbortSignal.timeout(Math.min(remaining, cap));
+}
+
+function checkStatus(response) {
+  if (response.ok) return;
+  const status = response.status;
+  // Never forward a rejected request to a different provider.
+  const retryable = status >= 500 || status === 408;
+  throw Object.assign(new Error('upstream_error'), { status, retryable });
+}
+
+async function viaBridge(c, agent_id, messages, deadline, fallback) {
   const payload = { agent_id, messages };
   if (process.env.CHAT_MODEL) payload.model = process.env.CHAT_MODEL;
   const r = await fetch(c.url + '/v1/chat', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + c.token },
     body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(55000),
+    signal: attemptSignal(deadline, fallback ? 35000 : BUDGET_MS),
   });
-  const d = await r.json().catch(() => ({}));
-  if (!r.ok || !d.reply) throw Object.assign(new Error(d.error || 'bridge_http_' + r.status), { status: r.status === 429 ? 429 : 502 });
-  return String(d.reply);
+  checkStatus(r);
+  const d = await r.json();
+  if (typeof d?.reply !== 'string' || !d.reply.trim()) throw new Error('invalid_reply');
+  return d.reply;
 }
 
-async function viaGemini(agent_id, messages) {
+async function viaGemini(agent_id, messages, deadline) {
   const key = process.env.GEMINI_API_KEY;
   const sys = PERSONAS[agent_id] || PERSONAS.staff_a;
   const contents = messages.map(m => ({
@@ -28,6 +46,7 @@ async function viaGemini(agent_id, messages) {
   }));
   let lastErr = null;
   for (const model of GEMINI_MODELS) {
+    const signal = attemptSignal(deadline, 20000);
     try {
       const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
         method: 'POST',
@@ -37,20 +56,27 @@ async function viaGemini(agent_id, messages) {
           contents,
           generationConfig: { maxOutputTokens: 600, temperature: 0.7 },
         }),
-        signal: AbortSignal.timeout(20000),
+        signal,
       });
-      const d = await r.json().catch(() => ({}));
-      if (!r.ok) { lastErr = Object.assign(new Error('gemini_http_' + r.status), { status: r.status === 429 ? 429 : 502 }); continue; }
+      // A model may be unavailable while another configured model works.
+      if (r.status === 404) { lastErr = new Error('unknown_model'); continue; }
+      checkStatus(r);
+      const d = await r.json();
       const txt = d.candidates && d.candidates[0] && d.candidates[0].content &&
         (d.candidates[0].content.parts || []).map(p => p.text || '').join('').trim();
       if (txt) return txt;
       lastErr = new Error('gemini_empty');
-    } catch (e) { lastErr = e; }
+    } catch (e) {
+      if (e.retryable === false) throw e;
+      lastErr = e;
+    }
   }
   throw lastErr || new Error('gemini_unavailable');
 }
 
 export default async function handler(req, res) {
+  const started = performance.now();
+  const deadline = started + BUDGET_MS;
   if (req.method !== 'POST') return send(res, 405, { error: 'method_not_allowed' });
   const c = config();
   const hasGemini = !!process.env.GEMINI_API_KEY;
@@ -59,7 +85,15 @@ export default async function handler(req, res) {
   if (allowed && req.headers.origin && req.headers.origin !== allowed) return send(res, 403, { error: 'origin_not_allowed' });
   if (!rateOk(clientIp(req), LIMIT)) return send(res, 429, { error: 'rate_limited' });
   let body;
-  try { body = await readJson(req); } catch (e) { return send(res, 400, { error: 'bad_json' }); }
+  try {
+    body = await readJson(req);
+  } catch (e) {
+    if (e.message === 'payload_too_large') return send(res, 413, { error: 'payload_too_large' });
+    return send(res, 400, { error: 'bad_json' });
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return send(res, 400, { error: 'bad_json' });
+  }
   const agent_id = String(body.agent_id || '');
   if (!ID_RE.test(agent_id)) return send(res, 400, { error: 'bad_agent_id' });
   const messages = (Array.isArray(body.messages) ? body.messages : []).slice(-12)
@@ -67,10 +101,27 @@ export default async function handler(req, res) {
     .map(m => ({ role: m.role, content: String(m.content || '').slice(0, 2000) }));
   if (!messages.length || messages[messages.length - 1].role !== 'user') return send(res, 400, { error: 'bad_messages' });
   if (!c.ok && !PERSONAS[agent_id]) return send(res, 400, { error: 'unknown_agent' });
+  let backend = c.ok ? 'bridge' : 'gemini';
   try {
-    if (c.ok) { try { return send(res, 200, { reply: await viaBridge(c, agent_id, messages) }); } catch (e) { if (!hasGemini) throw e; } }
-    return send(res, 200, { reply: await viaGemini(agent_id, messages) });
+    if (c.ok) {
+      try {
+        const reply = await viaBridge(c, agent_id, messages, deadline, hasGemini);
+        return send(res, 200, { reply });
+      } catch (e) {
+        if (!hasGemini || e.retryable === false) throw e;
+        backend = 'gemini';
+      }
+    }
+    return send(res, 200, { reply: await viaGemini(agent_id, messages, deadline) });
   } catch (e) {
-    return send(res, e.status || 504, { error: e.message || 'upstream_error' });
+    const timeout = e.name === 'TimeoutError' || performance.now() >= deadline;
+    const status = timeout ? 504 : e.status === 429 ? 429 : 502;
+    const error = timeout ? 'upstream_timeout' : status === 429 ? 'rate_limited' : 'upstream_error';
+    return send(res, status, { error });
+  } finally {
+    console.info(JSON.stringify({
+      event: 'chat_result', backend, fallback: c.ok && backend === 'gemini',
+      status: res.statusCode, duration_ms: Math.round(performance.now() - started),
+    }));
   }
 }
