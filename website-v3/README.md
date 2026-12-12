@@ -41,3 +41,12 @@ Deep link: `#char=qa_head`, `#room=lab_qa`.
 | Angka di papan skill ruangan | `skills.json` + aturan `room-categories.json` (estimasi) |
 
 Dokumen lain: `../docs/`.
+
+## Uji API lokal
+
+Jalankan `npm test` dari `website-v3` dengan Node 20 atau lebih baru.
+Tes memakai data sintetis dan tidak memerlukan kunci provider.
+Batas chat 64.000 byte berlaku pada UTF-8 mentah atau serialisasi JSON
+jika platform sudah mengurai body. Ukuran yang berlebihan menghasilkan
+HTTP 413, sedangkan JSON rusak menghasilkan 400. Tetapkan juga batas
+di gateway untuk membatasi alokasi sebelum platform mengurai body.

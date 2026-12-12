@@ -34,8 +34,29 @@ export function send(res, code, obj) {
 }
 
 export async function readJson(req, max = 64_000) {
-  if (req.body && typeof req.body === 'object') return req.body;
-  let raw = '';
-  for await (const chunk of req) { raw += chunk; if (raw.length > max) throw new Error('payload_too_large'); }
-  return raw ? JSON.parse(raw) : {};
+  const checkSize = size => {
+    if (size > max) throw new Error('payload_too_large');
+  };
+  const body = req.body;
+  if (body !== undefined) {
+    if (typeof body === 'string' || Buffer.isBuffer(body)) {
+      checkSize(Buffer.byteLength(body));
+      return JSON.parse(body.toString());
+    }
+    // A platform parser has already discarded wire formatting.
+    checkSize(Buffer.byteLength(JSON.stringify(body)));
+    return body;
+  }
+
+  const chunks = [];
+  let size = 0;
+  // Preserve the socket so the handler can send 413 on early exit.
+  const stream = req.iterator?.({ destroyOnReturn: false }) ?? req;
+  for await (const chunk of stream) {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    size += bytes.length;
+    checkSize(size);
+    chunks.push(bytes);
+  }
+  return size ? JSON.parse(Buffer.concat(chunks, size).toString('utf8')) : {};
 }

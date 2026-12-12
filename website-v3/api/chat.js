@@ -59,7 +59,15 @@ export default async function handler(req, res) {
   if (allowed && req.headers.origin && req.headers.origin !== allowed) return send(res, 403, { error: 'origin_not_allowed' });
   if (!rateOk(clientIp(req), LIMIT)) return send(res, 429, { error: 'rate_limited' });
   let body;
-  try { body = await readJson(req); } catch (e) { return send(res, 400, { error: 'bad_json' }); }
+  try {
+    body = await readJson(req);
+  } catch (e) {
+    if (e.message === 'payload_too_large') return send(res, 413, { error: 'payload_too_large' });
+    return send(res, 400, { error: 'bad_json' });
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return send(res, 400, { error: 'bad_json' });
+  }
   const agent_id = String(body.agent_id || '');
   if (!ID_RE.test(agent_id)) return send(res, 400, { error: 'bad_agent_id' });
   const messages = (Array.isArray(body.messages) ? body.messages : []).slice(-12)
