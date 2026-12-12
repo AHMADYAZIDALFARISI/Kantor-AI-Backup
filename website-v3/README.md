@@ -50,3 +50,22 @@ Batas chat 64.000 byte berlaku pada UTF-8 mentah atau serialisasi JSON
 jika platform sudah mengurai body. Ukuran yang berlebihan menghasilkan
 HTTP 413, sedangkan JSON rusak menghasilkan 400. Tetapkan juga batas
 di gateway untuk membatasi alokasi sebelum platform mengurai body.
+
+### Perilaku provider chat
+
+Handler memakai anggaran 55 detik untuk permintaan ke provider sejak awal handler.
+Jika bridge dan Gemini sama-sama dikonfigurasi, bridge mendapat hingga 35 detik.
+Setiap percobaan Gemini mendapat maksimal 20 detik atau sisa anggaran yang lebih kecil.
+Kegagalan jaringan, 408 atau 5xx dapat mengalihkan pesan ke Gemini. Aktifkan
+kedua provider hanya bila pengiriman pesan ke keduanya diizinkan. Penolakan
+akses atau kuota dari bridge menghentikan percobaan. Pastikan model yang
+dikonfigurasi tersedia sebelum pengujian staging.
+
+Pantau log JSON `chat_result` setelah percobaan provider. Field `backend`,
+`fallback`, `status` dan `duration_ms` membantu membedakan kegagalan server
+(502), kuota (429) dan timeout (504). Isi chat, kredensial dan detail error
+provider tidak disertakan. Penolakan input sebelum pemanggilan provider tidak
+menghasilkan event ini.
+
+Snapshot ini berbeda dari deployment CLI kantor-kcsh yang diamati pada
+12 Desember 2026. Jangan gunakan snapshot sebagai pengganti kode produksi.
